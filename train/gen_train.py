@@ -205,6 +205,8 @@ class GenTrainer(Trainer):
             help="The maximum total target sequence length after tokenization. Sequences longer "
             "than this will be truncated, sequences shorter will be padded.",
         )
+        parser.add_argument("--src_max_len", type=int, default=256)
+        parser.add_argument("--tgt_max_len", type=int, default=32)
         parser.add_argument("--hidden_size", type=int, default=768)
         parser.add_argument("--vocab_size", type=int, default=50265)
         parser.add_argument("--beam_size", type=int, default=10)

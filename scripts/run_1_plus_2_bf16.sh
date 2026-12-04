@@ -26,17 +26,21 @@ if [ ! -f "$DATA" ]; then
     "$PYTHON" preprocess/prepare_hf_csn.py -o "$DATA"
 fi
 
-echo "[$(date)] Stage 1: CodeBERT MLE Baseline (6 epochs, BF16, 2xA800 DDP)"
-"$TORCHRUN" --nproc_per_node=2 --master_port="$MASTER_PORT" \
-    -m train.gen_train \
-    --data "$DATA" \
-    --do_train --bf16 \
-    --train_epochs 6 --batch_size 64 --eval_batch_size 128 \
-    --learning_rate 5e-5 --num_workers 4
+if [ -n "${MLE_CKPT:-}" ] && [ -f "$MLE_CKPT" ]; then
+    echo "[$(date)] Stage 1 skipped (reusing MLE_CKPT=$MLE_CKPT)"
+else
+    echo "[$(date)] Stage 1: CodeBERT MLE Baseline (6 epochs, BF16, 2xA800 DDP)"
+    "$TORCHRUN" --nproc_per_node=2 --master_port="$MASTER_PORT" \
+        -m train.gen_train \
+        --data "$DATA" \
+        --do_train --bf16 \
+        --train_epochs 6 --batch_size 64 --eval_batch_size 128 \
+        --learning_rate 5e-5 --num_workers 4
 
-MLE_DIR=$(ls -dt ckpts/*_gen | head -n 1)
-MLE_CKPT=$(ls -t "$MLE_DIR"/gen_bestbleu_*.bin 2>/dev/null | head -n 1 || echo "$MLE_DIR/gen.bin")
-echo "[$(date)] Stage 1 complete. Best MLE checkpoint: $MLE_CKPT"
+    MLE_DIR=$(ls -dt ckpts/*_gen | head -n 1)
+    MLE_CKPT=$(ls -t "$MLE_DIR"/gen_bestbleu_*.bin 2>/dev/null | head -n 1 || echo "$MLE_DIR/gen.bin")
+    echo "[$(date)] Stage 1 complete. Best MLE checkpoint: $MLE_CKPT"
+fi
 
 echo "[$(date)] Stage 2 (Plan 2): SCST RL Fine-tuning (3 epochs, BF16, 2xA800 DDP)"
 "$TORCHRUN" --nproc_per_node=2 --master_port="$((MASTER_PORT + 1))" \
