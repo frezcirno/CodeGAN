@@ -69,15 +69,16 @@ class DisTrainer(Trainer):
 
                 self.opt.zero_grad()
                 raw_model = getattr(self.model, "module", self.model)
-                if hasattr(raw_model, "forward_logits"):
-                    logits = raw_model.forward_logits(source_ids, target_ids)
-                    loss = F.binary_cross_entropy_with_logits(logits, labels, reduction='mean')
-                else:
-                    prob = self.model(source_ids, target_ids).clamp(1e-6, 1.0 - 1e-6)
-                    loss = F.binary_cross_entropy(prob, labels, reduction='mean')
-                # mean() to average on multi-gpu
-                if loss.size():
-                    loss = loss.mean()
+                with self.autocast():
+                    if hasattr(raw_model, "forward_logits"):
+                        logits = raw_model.forward_logits(source_ids, target_ids)
+                        loss = F.binary_cross_entropy_with_logits(logits, labels, reduction='mean')
+                    else:
+                        prob = self.model(source_ids, target_ids).float().clamp(1e-6, 1.0 - 1e-6)
+                        loss = F.binary_cross_entropy(prob, labels, reduction='mean')
+                    # mean() to average on multi-gpu
+                    if loss.size():
+                        loss = loss.mean()
 
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
@@ -127,7 +128,7 @@ class DisTrainer(Trainer):
     def eval_acc(self, dataset):
         self.model.eval()
         return eval_dis_acc(self.model, self.device, dataset,
-                            self.eval_batch_size, self.num_workers)
+                            self.eval_batch_size, self.num_workers, bf16=self.bf16)
 
     def eval(self, train_dataset, valid_dataset, test_dataset):
         # loss = self.eval_loss(valid_dataset)
@@ -183,21 +184,25 @@ if __name__ == '__main__':
     @cache_result("cache/dataset_for_dis.bin", format="torch")
     def make_dataset_for_dis(train_dataset, valid_dataset, test_dataset):
         _gen = GenTrainer(args, run_dir, args.gen_load_path, _device, parallel=False)
+        _gen.model.eval()
         train_dataset = fakegen2(_gen.model, _device, train_dataset,
                                  args.gen_num_train_batchs,
                                  args.gen_batch_size,
                                  args.gen_beam_search,
-                                 args.num_workers)
+                                 args.num_workers,
+                                 bf16=args.bf16)
         valid_dataset = fakegen2(_gen.model, _device, valid_dataset,
                                  args.gen_num_valid_batchs,
                                  args.gen_batch_size,
                                  args.gen_beam_search,
-                                 args.num_workers)
+                                 args.num_workers,
+                                 bf16=args.bf16)
         test_dataset = fakegen2(_gen.model, _device, test_dataset,
                                 args.gen_num_test_batchs,
                                 args.gen_batch_size,
                                 args.gen_beam_search,
-                                args.num_workers)
+                                args.num_workers,
+                                bf16=args.bf16)
 
         return train_dataset, valid_dataset, test_dataset
 

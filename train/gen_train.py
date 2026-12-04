@@ -13,9 +13,8 @@ import torch.nn.functional as F
 import torch.optim as optim
 from torch import Tensor
 from torch.utils.data import TensorDataset, DataLoader, DistributedSampler, RandomSampler, SequentialSampler
-from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
-from transformers import AdamW, get_linear_schedule_with_warmup
+from transformers import get_linear_schedule_with_warmup
 
 from utils import occupy_mem, set_seed
 from utils.meter import MaxMeter, BatchAvgMeter, MinMeter
@@ -80,7 +79,7 @@ class GenTrainer(Trainer):
                 "weight_decay": 0.0,
             },
         ]
-        self.opt = AdamW(
+        self.opt = optim.AdamW(
             optimizer_grouped_parameters,
             lr=self.learning_rate,
             eps=self.adam_epsilon,
@@ -117,17 +116,19 @@ class GenTrainer(Trainer):
                 target_ids = self.to_model_device(batch[2])
                 target_mask = self.to_model_device(batch[3])
 
-                loss, num = self.model(source_ids, source_mask,
-                                       target_ids, target_mask)
-                # TODO: is it right?
-                if loss.size():
-                    loss = loss.sum()  # mean() to average on multi-gpu.
-                    num = num.sum()
-                loss.backward()
+                self.opt.zero_grad()
+                with self.autocast():
+                    loss, num = self.model(source_ids, source_mask,
+                                           target_ids, target_mask)
+                    if loss.size():
+                        loss = loss.sum()
+                        num = num.sum()
+                    step_loss = loss / num.float().clamp(min=1.0)
+                step_loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
 
                 # Update parameters
                 self.opt.step()
-                self.opt.zero_grad()
                 self.sch.step()
 
                 loss = avg_meter.update(loss.item(), num.item())
@@ -145,7 +146,7 @@ class GenTrainer(Trainer):
             if is_distributed():
                 sampler.set_epoch(self.epoch)
             self.train_epoch(dataloader)
-            # self.save_checkpoint('latest')
+            self.save_checkpoint('latest')
 
             self.eval_epoch(valid_dataset, test_dataset)
 
@@ -191,7 +192,8 @@ class GenTrainer(Trainer):
             self.get_path("output_file"),
             self.get_path("gold_file"),
             self.eval_batch_size,
-            self.num_workers
+            self.num_workers,
+            bf16=self.bf16,
         )
 
     @classmethod

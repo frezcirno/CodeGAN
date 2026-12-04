@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 from datetime import datetime, timedelta
 import logging
 import os
@@ -56,15 +57,21 @@ def save_model(model, path):
         dist.barrier()
 
 
+def bf16_autocast(enabled: bool):
+    if enabled and torch.cuda.is_available():
+        return torch.cuda.amp.autocast(dtype=torch.bfloat16)
+    return contextlib.nullcontext()
+
+
 def make_gan_dataset(gen, device, dataloader,
-                     num_batchs=0, beam_search=True) -> TensorDataset:
+                     num_batchs=0, beam_search=True, bf16=False) -> TensorDataset:
     all_source_ids = []
     all_target_ids = []
     all_g_target_ids = []
     batch_size_sum = 0
     batch_count = 0
 
-    with torch.no_grad():
+    with torch.no_grad(), bf16_autocast(bf16):
         for batch in tqdm(dataloader, "Making fake dataset", dynamic_ncols=True):
             source_ids = batch[0]
             source_mask = batch[1]
@@ -98,7 +105,7 @@ def make_gan_dataset(gen, device, dataloader,
 def fakegen2(
     gen, device, dataset: TensorDataset,
     num_batchs, batch_size,
-    beam_search=False, num_workers=4
+    beam_search=False, num_workers=4, bf16=False
 ) -> TensorDataset:
     """Generator mixed samples for discriminator training.
 
@@ -109,7 +116,7 @@ def fakegen2(
     """
     dataloader, sampler = eval_dataloader(dataset, batch_size, num_workers)
 
-    dataset = make_gan_dataset(gen, device, dataloader, num_batchs=num_batchs, beam_search=beam_search)
+    dataset = make_gan_dataset(gen, device, dataloader, num_batchs=num_batchs, beam_search=beam_search, bf16=bf16)
     if is_distributed():
         tensors = gather_all(dataset.tensors)
         return TensorDataset(*[torch.cat(ts) for ts in zip(*tensors)])
@@ -178,12 +185,13 @@ def evaluate_metrics(
     output_file: str,
     gold_file: str,
     batch_size,
-    num_workers=4
-) -> float:
+    num_workers=4,
+    bf16=False,
+) -> dict:
     dataloader, sampler = eval_dataloader(dataset, batch_size, num_workers)
     predicts = []
     golds = []
-    with torch.no_grad():
+    with torch.no_grad(), bf16_autocast(bf16):
         with tqdm(dataloader, dynamic_ncols=True) as bar:
             for batch in bar:
                 source_ids = batch[0]
@@ -204,7 +212,9 @@ def evaluate_metrics(
         metrics = compute_metrics(hypothesis=output_file, references=[gold_file],
                                   no_skipthoughts=True, no_glove=True)
     else:
-        metrics = {}
+        from utils.rewards import sentence_rouge_l
+        rouge_scores = [sentence_rouge_l(p, g) for p, g in zip(predicts, golds)]
+        metrics = {"rouge_l": float(sum(rouge_scores) / max(1, len(rouge_scores)))}
 
     predictions = bleu.write_output(output_file, gold_file, predicts, golds)
     goldMap, predictionMap = bleu.computeMaps(predictions, gold_file)
@@ -288,6 +298,7 @@ def eval_dis_acc(
     dataset: TensorDataset,
     batch_size: int,
     num_workers: int = 4,
+    bf16: bool = False,
 ) -> float:
     dataloader = DataLoader(
         dataset,
@@ -296,14 +307,14 @@ def eval_dis_acc(
         pin_memory=True,
     )
     acc_meter = BatchAvgMeter()
-    with torch.no_grad():
+    with torch.no_grad(), bf16_autocast(bf16):
         with tqdm(dataloader, "Accu 00.0000", dynamic_ncols=True) as bar:
             for batch in bar:
                 source_ids = batch[0].to(device)
                 target_ids = batch[1].to(device)
                 labels = batch[2]
 
-                prob = model(source_ids, target_ids).to("cpu").gt(0.5)
+                prob = model(source_ids, target_ids).float().to("cpu").gt(0.5)
 
                 right = labels.eq(prob).sum()
                 total = source_ids.size(0)
@@ -347,13 +358,14 @@ class Trainer(object):
         self.adam_epsilon = args.adam_epsilon
         self.weight_decay = args.weight_decay
         self.load_path = args.load_path
-
-        self.do_train = args.do_train
-        self.do_eval = args.do_eval
+        self.bf16 = getattr(args, "bf16", False)
 
         self.run_path = run_dir
         self.paths = {}
         self.best_loss = MinMeter()
+
+    def autocast(self):
+        return bf16_autocast(self.bf16)
 
     @classmethod
     def build_parallel(
@@ -418,6 +430,7 @@ class Trainer(object):
         parser.add_argument("--learning_rate", type=float, default=5e-5)
         parser.add_argument("--adam_epsilon", type=float, default=1e-8)
         parser.add_argument("--weight_decay", type=float, default=0.0)
+        parser.add_argument("--bf16", action="store_true", help="Enable bfloat16 mixed precision on CUDA.")
         parser.add_argument("--load_path", help="The path to the generator model")
 
     @classmethod

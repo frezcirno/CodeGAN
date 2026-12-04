@@ -4,7 +4,7 @@ import os
 import sys
 from typing import Literal
 from tqdm import tqdm, trange
-from transformers import AdamW, get_linear_schedule_with_warmup
+from transformers import get_linear_schedule_with_warmup
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -137,7 +137,7 @@ class GanTrainer(Trainer):
         sample_top_k = getattr(self.args, "sample_top_k", 0)
         sample_top_p = getattr(self.args, "sample_top_p", 1.0)
 
-        with torch.no_grad():
+        with torch.no_grad(), self.autocast():
             model = getattr(self.model, 'module', self.model)
             memory, memory_key_padding_mask = model.encode(source_ids, source_mask)
 
@@ -276,7 +276,7 @@ class GanTrainer(Trainer):
         source_mask = self.to_model_device(batch[1])
 
         # On-policy stochastic trajectory sampling (replaces deterministic greedy decoding)
-        with torch.no_grad():
+        with torch.no_grad(), self.autocast():
             pre_target_ids, pre_target_mask = self.model(
                 source_ids,
                 source_mask,
@@ -293,17 +293,18 @@ class GanTrainer(Trainer):
         )
 
         self.opt.zero_grad()
-        loss: Tensor = self.model(
-            source_ids=source_ids,
-            source_mask=source_mask,
-            target_ids=pre_target_ids,
-            target_mask=pre_target_mask,
-            rewards=advantages,
-            normalize_by_tokens=True,
-        )
+        with self.autocast():
+            loss: Tensor = self.model(
+                source_ids=source_ids,
+                source_mask=source_mask,
+                target_ids=pre_target_ids,
+                target_mask=pre_target_mask,
+                rewards=advantages,
+                normalize_by_tokens=True,
+            )
 
-        if loss.size():
-            loss = loss.mean()
+            if loss.size():
+                loss = loss.mean()
 
         loss.backward()
         max_grad_norm = getattr(self.args, "max_grad_norm", 1.0)
@@ -321,18 +322,19 @@ class GanTrainer(Trainer):
         target_mask = self.to_model_device(batch[3])
 
         self.opt.zero_grad()
-        rewards = torch.ones_like(target_ids, dtype=torch.float) * target_mask.float()
-        tloss = self.model(
-            source_ids=source_ids,
-            source_mask=source_mask,
-            target_ids=target_ids,
-            target_mask=target_mask,
-            rewards=rewards,
-            normalize_by_tokens=True,
-        )
+        with self.autocast():
+            rewards = torch.ones_like(target_ids, dtype=torch.float) * target_mask.float()
+            tloss = self.model(
+                source_ids=source_ids,
+                source_mask=source_mask,
+                target_ids=target_ids,
+                target_mask=target_mask,
+                rewards=rewards,
+                normalize_by_tokens=True,
+            )
 
-        if tloss.size():
-            tloss = tloss.mean()
+            if tloss.size():
+                tloss = tloss.mean()
 
         tloss.backward()
         max_grad_norm = getattr(self.args, "max_grad_norm", 1.0)
@@ -358,15 +360,16 @@ class GanTrainer(Trainer):
 
                     self.dis_opt.zero_grad()
                     raw_dis = getattr(self.dis, "module", self.dis)
-                    if hasattr(raw_dis, "forward_logits"):
-                        logits = raw_dis.forward_logits(source_ids, target_ids)
-                        loss = F.binary_cross_entropy_with_logits(logits, labels, reduction='mean')
-                    else:
-                        prob = self.dis(source_ids, target_ids).clamp(1e-6, 1.0 - 1e-6)
-                        loss = F.binary_cross_entropy(prob, labels, reduction='mean')
-                    # mean() to average on multi-gpu
-                    if loss.size():
-                        loss = loss.mean()
+                    with self.autocast():
+                        if hasattr(raw_dis, "forward_logits"):
+                            logits = raw_dis.forward_logits(source_ids, target_ids)
+                            loss = F.binary_cross_entropy_with_logits(logits, labels, reduction='mean')
+                        else:
+                            prob = self.dis(source_ids, target_ids).float().clamp(1e-6, 1.0 - 1e-6)
+                            loss = F.binary_cross_entropy(prob, labels, reduction='mean')
+                        # mean() to average on multi-gpu
+                        if loss.size():
+                            loss = loss.mean()
 
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(self.dis.parameters(), 1.0)
@@ -418,7 +421,7 @@ class GanTrainer(Trainer):
             # (re)generate fake dataset
             dis_train_dataset = fakegen2(self.model, self.device, train_dataset,
                                          self.args.gen_num_train_batchs, self.args.gen_batch_size,
-                                         self.args.gen_beam_search, self.num_workers)
+                                         self.args.gen_beam_search, self.num_workers, bf16=self.bf16)
 
             dataloader, sampler = self.train_dataloader(dis_train_dataset)
 
@@ -463,7 +466,7 @@ class GanTrainer(Trainer):
     def eval_dis_acc(self, test_dataset):
         test_dataset = fakegen2(self.model, self.device, test_dataset,
                                 self.args.gen_num_test_batchs, self.args.gen_batch_size,
-                                self.args.gen_beam_search, self.num_workers)
+                                self.args.gen_beam_search, self.num_workers, bf16=self.bf16)
 
         return eval_dis_acc(
             self.dis,
@@ -471,6 +474,7 @@ class GanTrainer(Trainer):
             test_dataset,
             self.eval_batch_size,
             self.num_workers,
+            bf16=self.bf16,
         )
 
     def eval_epoch_gen(self, valid_dataset, test_dataset):
@@ -516,7 +520,8 @@ class GanTrainer(Trainer):
             self.get_path("output_file"),
             self.get_path("gold_file"),
             self.eval_batch_size,
-            self.num_workers
+            self.num_workers,
+            bf16=self.bf16,
         )
 
     @classmethod

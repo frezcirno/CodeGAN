@@ -110,7 +110,7 @@ class SCSTTrainer(Trainer):
         raw_model = getattr(self.model, "module", self.model)
 
         # 1. Generate sampled trajectory y^s and greedy baseline y_greedy (no grad)
-        with torch.no_grad():
+        with torch.no_grad(), self.autocast():
             memory, memory_key_padding_mask = raw_model.encode(source_ids, source_mask)
             sample_ids, sample_mask = raw_model.sample_predict(
                 memory=memory,
@@ -147,31 +147,32 @@ class SCSTTrainer(Trainer):
         # 3. Compute RL loss + optional MLE anchor loss
         self.opt.zero_grad()
 
-        rl_loss: Tensor = self.model(
-            source_ids=source_ids,
-            source_mask=source_mask,
-            target_ids=sample_ids,
-            target_mask=sample_mask,
-            rewards=token_advantages,
-            normalize_by_tokens=True,
-        )
-        if rl_loss.size():
-            rl_loss = rl_loss.mean()
-
-        rl_weight = getattr(self.args, "rl_weight", 0.95)
-        if rl_weight < 1.0:
-            mle_loss_sum, active_cnt = self.model(
+        with self.autocast():
+            rl_loss: Tensor = self.model(
                 source_ids=source_ids,
                 source_mask=source_mask,
-                target_ids=target_ids,
-                target_mask=target_mask,
+                target_ids=sample_ids,
+                target_mask=sample_mask,
+                rewards=token_advantages,
+                normalize_by_tokens=True,
             )
-            mle_loss = mle_loss_sum / active_cnt.float().clamp(min=1.0)
-            if mle_loss.size():
-                mle_loss = mle_loss.mean()
-            loss = rl_weight * rl_loss + (1.0 - rl_weight) * mle_loss
-        else:
-            loss = rl_loss
+            if rl_loss.size():
+                rl_loss = rl_loss.mean()
+
+            rl_weight = getattr(self.args, "rl_weight", 0.95)
+            if rl_weight < 1.0:
+                mle_loss_sum, active_cnt = self.model(
+                    source_ids=source_ids,
+                    source_mask=source_mask,
+                    target_ids=target_ids,
+                    target_mask=target_mask,
+                )
+                mle_loss = mle_loss_sum / active_cnt.float().clamp(min=1.0)
+                if mle_loss.size():
+                    mle_loss = mle_loss.mean()
+                loss = rl_weight * rl_loss + (1.0 - rl_weight) * mle_loss
+            else:
+                loss = rl_loss
 
         loss.backward()
         max_grad_norm = getattr(self.args, "max_grad_norm", 1.0)
@@ -236,6 +237,7 @@ class SCSTTrainer(Trainer):
             self.get_path("gold_file"),
             self.eval_batch_size,
             self.num_workers,
+            bf16=self.bf16,
         )
 
     @classmethod

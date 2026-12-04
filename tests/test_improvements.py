@@ -211,6 +211,7 @@ class TestCodeGANImprovements(unittest.TestCase):
         )
         trainer = object.__new__(GanTrainer)
         trainer.args = args
+        trainer.bf16 = False
         trainer.device = torch.device("cpu")
         trainer.dis_device = torch.device("cpu")
         trainer.model = self.gen
@@ -256,6 +257,7 @@ class TestCodeGANImprovements(unittest.TestCase):
         )
         trainer = object.__new__(SCSTTrainer)
         trainer.args = args
+        trainer.bf16 = False
         trainer.device = torch.device("cpu")
         trainer.model = self.gen
         trainer.opt = torch.optim.AdamW(trainer.model.parameters(), lr=1e-4)
