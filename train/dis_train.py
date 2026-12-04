@@ -18,7 +18,7 @@ from utils import set_seed
 from utils.cache import cache_result
 from utils.dist import is_distributed, is_master, local_rank, rank, world_size
 from utils.meter import MaxMeter, BatchAvgMeter, Meaner, MinMeter
-from model.cnn1 import CNNClassifier as Discriminator
+from model import build_discriminator
 
 logger = logging.getLogger(__name__)
 
@@ -27,11 +27,13 @@ class DisTrainer(Trainer):
     def __init__(self, args, run_dir, load_path, device, parallel=True):
         super().__init__(args, run_dir, device)
 
-        self.model = Discriminator(
-            args.src_max_len,
-            args.tgt_max_len,
-            args.vocab_size,
-            args.dis_hidden_size,
+        dis_type = getattr(args, "dis_type", "cnn_cross")
+        self.model = build_discriminator(
+            dis_type=dis_type,
+            src_max_len=args.src_max_len,
+            tgt_max_len=args.tgt_max_len,
+            vocab_size=args.vocab_size,
+            hidden_size=args.dis_hidden_size,
         )
 
         if load_path:
@@ -65,15 +67,21 @@ class DisTrainer(Trainer):
                 target_ids = self.to_model_device(batch[1])
                 labels = self.to_model_device(batch[2])
 
-                prob = self.model(source_ids, target_ids)
-                loss = F.binary_cross_entropy(prob, labels, reduction='sum')
+                self.opt.zero_grad()
+                raw_model = getattr(self.model, "module", self.model)
+                if hasattr(raw_model, "forward_logits"):
+                    logits = raw_model.forward_logits(source_ids, target_ids)
+                    loss = F.binary_cross_entropy_with_logits(logits, labels, reduction='mean')
+                else:
+                    prob = self.model(source_ids, target_ids).clamp(1e-6, 1.0 - 1e-6)
+                    loss = F.binary_cross_entropy(prob, labels, reduction='mean')
                 # mean() to average on multi-gpu
                 if loss.size():
                     loss = loss.mean()
 
                 loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
                 self.opt.step()
-                self.opt.zero_grad()
 
                 avg_loss = loss_meter.update(loss.item(), labels.size(0))
                 bar.set_description(f"BCEloss {avg_loss:.4f}")
@@ -138,6 +146,13 @@ class DisTrainer(Trainer):
         parser.add_argument('--gen_beam_search', action='store_true')
 
         parser.add_argument("--dis_hidden_size", type=int, default=768)
+        parser.add_argument(
+            "--dis_type",
+            type=str,
+            default="cnn_cross",
+            choices=["cnn_cross", "codebert", "cnn1", "cnn"],
+            help="Discriminator architecture: cnn_cross (cross-modal CNN), codebert (cross-encoder), cnn1, cnn.",
+        )
 
 
 if __name__ == '__main__':

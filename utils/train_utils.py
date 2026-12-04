@@ -6,7 +6,6 @@ import random
 from typing import List, Literal, Optional, OrderedDict, Sequence, Tuple
 import numpy as np
 import pandas as pd
-import swifter
 import torch
 import torch.optim as optim
 import torch.nn as nn
@@ -25,7 +24,10 @@ from torch.utils.data import (
     ConcatDataset,
     SequentialSampler,
 )
-from nlgeval import compute_metrics
+try:
+    from nlgeval import compute_metrics
+except ImportError:
+    compute_metrics = None
 from torch.utils.data.distributed import DistributedSampler
 
 import bleu
@@ -198,8 +200,11 @@ def evaluate_metrics(
 
     write_output(output_file, gold_file, predicts, golds)
 
-    metrics = compute_metrics(hypothesis=output_file, references=[gold_file],
-                              no_skipthoughts=True, no_glove=True)
+    if compute_metrics is not None:
+        metrics = compute_metrics(hypothesis=output_file, references=[gold_file],
+                                  no_skipthoughts=True, no_glove=True)
+    else:
+        metrics = {}
 
     predictions = bleu.write_output(output_file, gold_file, predicts, golds)
     goldMap, predictionMap = bleu.computeMaps(predictions, gold_file)

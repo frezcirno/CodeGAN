@@ -1,13 +1,38 @@
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
 from beam import Beam
-from .roberta import RobertaModel
+from .roberta import RobertaConfig, RobertaModel
 from .decoder import TransformerDecoder
 import tokenizer
+
+
+def _filter_logits(logits: Tensor, temperature: float = 1.0, top_k: int = 0, top_p: float = 1.0) -> Tensor:
+    """Apply temperature scaling and optional top-k / top-p (nucleus) filtering."""
+    if temperature <= 0:
+        raise ValueError(f"temperature must be > 0, got {temperature}")
+    logits = logits / temperature
+
+    if top_k > 0:
+        k = min(top_k, logits.size(-1))
+        threshold = torch.topk(logits, k, dim=-1).values[..., -1, None]
+        logits = logits.masked_fill(logits < threshold, float("-inf"))
+
+    if 0.0 < top_p < 1.0:
+        sorted_logits, sorted_indices = torch.sort(logits, descending=True, dim=-1)
+        cumulative_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
+        sorted_indices_to_remove = cumulative_probs > top_p
+        sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
+        sorted_indices_to_remove[..., 0] = False
+        indices_to_remove = sorted_indices_to_remove.scatter(
+            dim=-1, index=sorted_indices, src=sorted_indices_to_remove
+        )
+        logits = logits.masked_fill(indices_to_remove, float("-inf"))
+
+    return logits
 
 
 def mask_target(target_ids: Tensor) -> Tuple[Tensor, Tensor]:
@@ -15,14 +40,15 @@ def mask_target(target_ids: Tensor) -> Tuple[Tensor, Tensor]:
     bos, token, eos -> 1
     pad -> 0
     """
+    target_ids = target_ids.clone()
     mask = torch.ones_like(target_ids, dtype=torch.int64)
 
     for i, batch in enumerate(target_ids):
-        try:
-            index_of_eos = (batch == tokenizer.eos_token_id).nonzero()[0]
-        except IndexError:
+        eos_positions = (batch == tokenizer.eos_token_id).nonzero(as_tuple=False)
+        if eos_positions.numel() == 0:
             continue
-        mask[i][index_of_eos + 1:] = 0
+        index_of_eos = eos_positions[0].item()
+        mask[i, index_of_eos + 1:] = 0
 
     target_ids[(1 - mask).bool()] = tokenizer.pad_token_id
     mask = mask.to(target_ids.device)
@@ -31,7 +57,7 @@ def mask_target(target_ids: Tensor) -> Tuple[Tensor, Tensor]:
 
 class CodeBert(nn.Module):
     """
-        Generator model, robert + transformer
+        Generator model, roberta + transformer
 
         Parameters:
 
@@ -47,10 +73,16 @@ class CodeBert(nn.Module):
         vocab_size: int,
         beam_size: int,
         max_length: int,
+        encoder_config: Optional[RobertaConfig] = None,
+        decoder_nhead: int = 12,
+        decoder_layers: int = 6,
     ):
         super().__init__()
-        self.encoder = RobertaModel.from_pretrained("microsoft/codebert-base")
-        self.decoder = TransformerDecoder(hidden_size)
+        if encoder_config is not None:
+            self.encoder = RobertaModel(encoder_config)
+        else:
+            self.encoder = RobertaModel.from_pretrained("microsoft/codebert-base")
+        self.decoder = TransformerDecoder(hidden_size, nhead=decoder_nhead, num_layers=decoder_layers)
         self.hidden_size = hidden_size
         self.vocab_size = vocab_size
         self.beam_size = beam_size
@@ -170,21 +202,36 @@ class CodeBert(nn.Module):
         rewards=None,
         init_given_num=None,
         beam_search=False,
+        sample=False,
+        temperature: float = 1.0,
+        top_k: int = 0,
+        top_p: float = 1.0,
+        normalize_by_tokens: bool = True,
     ):
         """
-        has target_mask -> get_loss
-        init_given_num -> rollout_predict
-        else -> greedy_predict
+        Dispatch modes:
+        - init_given_num is not None -> rollout_predict
+        - rewards is not None -> gan_get_loss (supports signed Advantage rewards)
+        - target_mask is not None -> get_loss (MLE cross-entropy)
+        - beam_search=True -> beam_predict
+        - sample=True -> sample_predict (stochastic on-policy decoding)
+        - else -> predict (greedy decoding)
         """
         if init_given_num is not None:
             if memory is None:
                 memory, memory_key_padding_mask = self.encode(source_ids, source_mask)
-            return self.rollout_predict(memory, memory_key_padding_mask, target_ids, init_given_num)
+            return self.rollout_predict(
+                memory, memory_key_padding_mask, target_ids, init_given_num,
+                temperature=temperature, top_k=top_k, top_p=top_p,
+            )
 
         if rewards is not None:
             if memory is None:
                 memory, memory_key_padding_mask = self.encode(source_ids, source_mask)
-            return self.gan_get_loss(memory, memory_key_padding_mask, target_ids, rewards)
+            return self.gan_get_loss(
+                memory, memory_key_padding_mask, target_ids, rewards,
+                target_mask=target_mask, normalize_by_tokens=normalize_by_tokens,
+            )
 
         if target_mask is not None:
             if memory is None:
@@ -194,7 +241,17 @@ class CodeBert(nn.Module):
         if beam_search:
             return self.beam_predict(source_ids, source_mask)
 
-        return self.predict(source_ids, source_mask)
+        if sample:
+            return self.sample_predict(
+                source_ids, source_mask,
+                memory=memory, memory_key_padding_mask=memory_key_padding_mask,
+                temperature=temperature, top_k=top_k, top_p=top_p,
+            )
+
+        return self.predict(
+            source_ids, source_mask,
+            memory=memory, memory_key_padding_mask=memory_key_padding_mask,
+        )
 
     def get_loss(self, memory, memory_key_padding_mask, target_ids, target_mask):
         """
@@ -302,16 +359,9 @@ class CodeBert(nn.Module):
         # [batch_size x max_length] (value: id)
         return torch.tensor(preds, dtype=torch.int64, device=device), None
 
-    def predict(self, source_ids, source_mask):
+    def predict(self, source_ids=None, source_mask=None, memory=None, memory_key_padding_mask=None):
         """
-        Predict use greedy search
-        <s> -> a
-        <s>,a -> a,b
-        <s>,a,b -> a,b,c
-        ...
-        <s>,...,y -> ...,y,z
-        return a,...,z
-
+        Predict using greedy search.
         Inputs:
             source_ids: [batch_size x src_max_len]
             source_mask: [batch_size x src_max_len]
@@ -320,42 +370,74 @@ class CodeBert(nn.Module):
             target_ids: [batch_size x max_length], with bos
             target_mask: [batch_size x max_length]
         """
-        batch_size = source_ids.size(0)
-        device = source_ids.device
+        if memory is None:
+            memory, memory_key_padding_mask = self.encode(source_ids, source_mask)
 
-        memory, memory_key_padding_mask = self.encode(source_ids, source_mask)
+        batch_size = memory.size(0)
+        device = memory.device
 
         target_ids = torch.full((batch_size, 1), tokenizer.bos_token_id, dtype=torch.int64, device=device)
 
-        # has_end = torch.zeros(batch_size, dtype=torch.bool)
         for _ in range(self.max_length - 1):
-            # [batch_size x vocab_size] (value: probs)
             last_logits = self.decode_last(target_ids, memory, memory_key_padding_mask)
-
-            # out = F.log_softmax(last_logits, dim=1)
-            out = last_logits
-
-            pred = out.argmax(1)  # [batch_size ] (values: id)
+            pred = last_logits.argmax(1)  # [batch_size]
             target_ids = torch.cat([target_ids, pred.unsqueeze(1)], 1)
 
-        # target_ids: [batch_size x max_length]
-        # [batch_size x max_length x vocab_size]
+        return mask_target(target_ids)
+
+    def sample_predict(
+        self,
+        source_ids=None,
+        source_mask=None,
+        memory=None,
+        memory_key_padding_mask=None,
+        temperature: float = 1.0,
+        top_k: int = 0,
+        top_p: float = 1.0,
+    ):
+        """
+        Stochastic on-policy decoding using multinomial sampling (with optional
+        temperature / top-k / top-p filtering) for Policy Gradient & SCST exploration.
+
+        Outputs:
+            target_ids: [batch_size x max_length], with bos
+            target_mask: [batch_size x max_length]
+        """
+        if memory is None:
+            memory, memory_key_padding_mask = self.encode(source_ids, source_mask)
+
+        batch_size = memory.size(0)
+        device = memory.device
+
+        target_ids = torch.full((batch_size, 1), tokenizer.bos_token_id, dtype=torch.int64, device=device)
+
+        for _ in range(self.max_length - 1):
+            last_logits = self.decode_last(target_ids, memory, memory_key_padding_mask)
+            filtered = _filter_logits(last_logits, temperature=temperature, top_k=top_k, top_p=top_p)
+            probs = F.softmax(filtered, dim=-1)
+            pred = torch.multinomial(probs, 1)  # [batch_size, 1]
+            target_ids = torch.cat([target_ids, pred], 1)
 
         return mask_target(target_ids)
 
     def rollout_predict(
         self,
-        memory, memory_key_padding_mask, init_target_ids, init_given_num
+        memory,
+        memory_key_padding_mask,
+        init_target_ids,
+        init_given_num,
+        temperature: float = 1.0,
+        top_k: int = 0,
+        top_p: float = 1.0,
     ):
         """
-        Predict like self.predict(), but
-            1) sampling use multinomial()
-            2) initial input is given rather than bos
+        Rollout completion starting from a given prefix using stochastic sampling.
 
         Inputs:
-            context: [batch_size x src_max_len x hidden_size]
-            memory_key_padding_mask = (1 - source_mask).bool()
-            init_target_ids: [batch_size x init_length], generated target by self.predict()
+            memory: [batch_size x src_max_len x hidden_size]
+            memory_key_padding_mask: (1 - source_mask).bool()
+            init_target_ids: [batch_size x init_length]
+            init_given_num: prefix length (>= 1)
 
         Outputs:
             target_ids: [batch_size x max_length]
@@ -364,56 +446,55 @@ class CodeBert(nn.Module):
         target_ids = init_target_ids[:, :init_given_num]
 
         for _ in range(init_given_num, self.max_length):
-            # [batch_size x i]
             last_logit = self.decode_last(target_ids, memory, memory_key_padding_mask)
-            last_logit = F.softmax(last_logit, dim=1)
-            # [batch_size x vocab_size]
-            pred = torch.multinomial(last_logit, 1)  # sampling one sample
-            # [batch_size ]
-
+            filtered = _filter_logits(last_logit, temperature=temperature, top_k=top_k, top_p=top_p)
+            probs = F.softmax(filtered, dim=-1)
+            pred = torch.multinomial(probs, 1)
             target_ids = torch.cat([target_ids, pred], 1)
 
-        # target_ids: [batch_size x max_length]
         return mask_target(target_ids)
 
-    def gan_get_loss(self, memory, memory_key_padding_mask, target_ids, rewards):
+    def gan_get_loss(
+        self,
+        memory,
+        memory_key_padding_mask,
+        target_ids,
+        rewards,
+        target_mask: Optional[Tensor] = None,
+        normalize_by_tokens: bool = True,
+    ):
         """
+        REINFORCE / Advantage Policy Gradient loss (supports both positive and negative
+        baseline-subtracted advantages).
+
         Inputs:
             memory: [batch_size x src_max_len x hidden_size]
-            memory_key_padding_mask = (1 - source_mask).bool()
-            target_ids: [batch_size x tgt_max_len], generated target by self.predict()
-            rewards: [batch_size x src_max_len]
+            memory_key_padding_mask: [batch_size x src_max_len]
+            target_ids: [batch_size x tgt_max_len]
+            rewards: [batch_size x tgt_max_len] (step-level reward or advantage; index 0 is <bos>)
+            target_mask: optional [batch_size x tgt_max_len] (1 for active tokens, 0 for pad)
+            normalize_by_tokens: if True, average over active non-pad tokens
 
         Outputs:
-            loss: (sum of a batch)
+            loss: scalar tensor
         """
-        logits = self.decode(target_ids, memory, memory_key_padding_mask)  # [batch_size x tgt_max_len x vocab_size]
-        out = F.log_softmax(logits, dim=2)
-        shift_logits = out[:, :-1, :]
-        # [batch_size x tgt_max_len-1 x vocab_size]
+        logits = self.decode(target_ids, memory, memory_key_padding_mask)  # [B, T, V]
+        log_probs = F.log_softmax(logits[:, :-1, :], dim=-1)               # [B, T-1, V]
 
-        flat_lm_logits = shift_logits.reshape(-1, shift_logits.size(-1))
-        # [batch_size*tgt_max_len-1, vocab_size]
-        flat_target_ids: Tensor = target_ids[..., 1:].reshape(-1)
-        flat_rewards: Tensor = rewards[..., 1:].reshape(-1)
-        # [batch_size*tgt_max_len-1]
+        next_targets = target_ids[:, 1:].long()                            # [B, T-1]
+        next_rewards = rewards[:, 1:].float()                              # [B, T-1]
 
-        """
-        shift_logits[i]: the next word vocab
-        flat_target_ids[i]: the real next word
-        flat_rewards[i]: the reward of using the word
-        """
-        flat_target_ids *= ~flat_target_ids.eq(tokenizer.pad_token_id)
-        flat_target_onehot: Tensor = F.one_hot(flat_target_ids, self.vocab_size).float()
+        if target_mask is not None:
+            active_mask = target_mask[:, 1:].bool()
+        else:
+            active_mask = next_targets.ne(tokenizer.pad_token_id)
 
-        # [batch_size*tgt_max_len-1]
-        chosen_logits = torch.sum(flat_lm_logits * flat_target_onehot, dim=1)
-        loss = torch.sum(chosen_logits * flat_rewards)
+        # Gather log P(y_t | y_{<t}, x) without allocating a [B*(T-1), V] one-hot tensor
+        chosen_log_probs = log_probs.gather(dim=-1, index=next_targets.unsqueeze(-1)).squeeze(-1)
+        weighted = chosen_log_probs * next_rewards * active_mask.float()
 
-        # loss = torch.tensor(0.0, device=flat_lm_logits.device)
-        # for i, vocab in enumerate(flat_lm_logits):
-        #     choice = flat_target_ids[i]
-        #     if choice != tokenizer.pad_token_id:
-        #         loss += vocab[choice] * flat_rewards[i]
-
-        return -loss
+        loss = -weighted.sum()
+        if normalize_by_tokens:
+            denom = active_mask.float().sum().clamp(min=1.0)
+            loss = loss / denom
+        return loss

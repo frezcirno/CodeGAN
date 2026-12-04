@@ -8,11 +8,13 @@ class TransformerDecoder(nn.Module):
     def __init__(
         self,
         hidden_size: int,
+        nhead: int = 12,
+        num_layers: int = 6,
     ):
         super().__init__()
         self.decoder = nn.TransformerDecoder(
-            nn.TransformerDecoderLayer(d_model=hidden_size, nhead=12, batch_first=True),
-            num_layers=6,
+            nn.TransformerDecoderLayer(d_model=hidden_size, nhead=nhead, batch_first=True),
+            num_layers=num_layers,
         )
 
     def forward(
