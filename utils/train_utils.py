@@ -491,7 +491,6 @@ def setup_gpu(device_ids: List[int], occupy=False) -> Tuple[int, List[int]]:
         local_device_id = _device_ids[local_rank()]
 
         torch.cuda.set_device(local_device_id)
-        os.environ["CUDA_VISIBLE_DEVICES"] = f"{local_device_id}"
 
         _device_ids = [local_device_id]
         _device = local_device_id

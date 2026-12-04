@@ -144,23 +144,30 @@ class SCSTTrainer(Trainer):
         active_mask[:, 0] = 0.0
         token_advantages = seq_advantage.unsqueeze(1) * active_mask  # [B, T]
 
-        # 3. Compute RL loss + optional MLE anchor loss
+        # 3. Compute RL loss + optional MLE anchor loss (DDP-safe gradient accumulation)
         self.opt.zero_grad()
+        rl_weight = getattr(self.args, "rl_weight", 0.95)
+        use_mle = rl_weight < 1.0
 
-        with self.autocast():
-            rl_loss: Tensor = self.model(
-                source_ids=source_ids,
-                source_mask=source_mask,
-                target_ids=sample_ids,
-                target_mask=sample_mask,
-                rewards=token_advantages,
-                normalize_by_tokens=True,
-            )
-            if rl_loss.size():
-                rl_loss = rl_loss.mean()
+        sync_ctx = self.model.no_sync() if (use_mle and hasattr(self.model, "no_sync")) else torch.enable_grad()
+        with sync_ctx:
+            with self.autocast():
+                rl_loss: Tensor = self.model(
+                    source_ids=source_ids,
+                    source_mask=source_mask,
+                    target_ids=sample_ids,
+                    target_mask=sample_mask,
+                    rewards=token_advantages,
+                    normalize_by_tokens=True,
+                )
+                if rl_loss.size():
+                    rl_loss = rl_loss.mean()
+                scaled_rl = rl_weight * rl_loss
+            scaled_rl.backward()
 
-            rl_weight = getattr(self.args, "rl_weight", 0.95)
-            if rl_weight < 1.0:
+        total_loss_val = float(scaled_rl.item())
+        if use_mle:
+            with self.autocast():
                 mle_loss_sum, active_cnt = self.model(
                     source_ids=source_ids,
                     source_mask=source_mask,
@@ -170,11 +177,10 @@ class SCSTTrainer(Trainer):
                 mle_loss = mle_loss_sum / active_cnt.float().clamp(min=1.0)
                 if mle_loss.size():
                     mle_loss = mle_loss.mean()
-                loss = rl_weight * rl_loss + (1.0 - rl_weight) * mle_loss
-            else:
-                loss = rl_loss
+                scaled_mle = (1.0 - rl_weight) * mle_loss
+            scaled_mle.backward()
+            total_loss_val += float(scaled_mle.item())
 
-        loss.backward()
         max_grad_norm = getattr(self.args, "max_grad_norm", 1.0)
         if max_grad_norm > 0:
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_grad_norm)
@@ -182,7 +188,7 @@ class SCSTTrainer(Trainer):
         self.sch.step()
 
         return {
-            "loss": float(loss.item()),
+            "loss": total_loss_val,
             "rl_loss": float(rl_loss.item()),
             "reward_sample": float(r_sample_t.mean().item()),
             "reward_greedy": float(r_greedy_t.mean().item()),

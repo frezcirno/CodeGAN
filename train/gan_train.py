@@ -362,7 +362,7 @@ class GanTrainer(Trainer):
                     raw_dis = getattr(self.dis, "module", self.dis)
                     with self.autocast():
                         if hasattr(raw_dis, "forward_logits"):
-                            logits = raw_dis.forward_logits(source_ids, target_ids)
+                            logits = self.dis(source_ids, target_ids, return_logits=True)
                             loss = F.binary_cross_entropy_with_logits(logits, labels, reduction='mean')
                         else:
                             prob = self.dis(source_ids, target_ids).float().clamp(1e-6, 1.0 - 1e-6)

@@ -99,12 +99,13 @@ class CrossModalCNNClassifier(nn.Module):
         fused = torch.cat([u, v, torch.abs(u - v), u * v], dim=1)
         return self.classifier(fused).squeeze(-1)
 
-    def forward(self, source_ids: Tensor, target_ids: Tensor) -> Tensor:
+    def forward(self, source_ids: Tensor, target_ids: Tensor, return_logits: bool = False) -> Tensor:
         """
         Inputs:
             source_ids: [batch_size, src_max_len]
             target_ids: [batch_size, tgt_max_len]
         Outputs:
-            scores: [batch_size] in (0, 1)
+            scores: [batch_size] in (0, 1), or raw logits if return_logits=True
         """
-        return torch.sigmoid(self.forward_logits(source_ids, target_ids))
+        logits = self.forward_logits(source_ids, target_ids)
+        return logits if return_logits else torch.sigmoid(logits)

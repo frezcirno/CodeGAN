@@ -71,7 +71,7 @@ class DisTrainer(Trainer):
                 raw_model = getattr(self.model, "module", self.model)
                 with self.autocast():
                     if hasattr(raw_model, "forward_logits"):
-                        logits = raw_model.forward_logits(source_ids, target_ids)
+                        logits = self.model(source_ids, target_ids, return_logits=True)
                         loss = F.binary_cross_entropy_with_logits(logits, labels, reduction='mean')
                     else:
                         prob = self.model(source_ids, target_ids).float().clamp(1e-6, 1.0 - 1e-6)
